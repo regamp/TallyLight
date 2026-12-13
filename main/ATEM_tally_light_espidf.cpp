@@ -23,6 +23,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/ringbuf.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
@@ -51,7 +52,6 @@ constexpr size_t kAtemOutOfOrderCapacity = 32;
 constexpr size_t kAtemMaxPacketSize = 1500;
 constexpr size_t kAtemBufferedPacketSize = 256;
 constexpr bool kAckDuringInit = true;
-constexpr bool kReuseLocalPort = true;
 constexpr int kWifiConnected = BIT0;
 constexpr uint32_t kInitRequestRetryMs = 1000;
 constexpr uint32_t kInitRequestCheckMs = 200;
@@ -65,15 +65,15 @@ constexpr uint32_t kDebugAutoDisableMs = 10 * 60 * 1000;
 constexpr size_t kMaxNeopixelCount = 64;
 constexpr size_t kDiagnosticEventCount = 32;
 constexpr uint32_t kSoftProbeMs = 1500;
+constexpr uint32_t kSecondSoftProbeMs = 3000;
 constexpr uint32_t kSilentTimeoutEstablishedMs = 5000;
 constexpr uint32_t kSilentTimeoutHandshakeMs = 5000;
-constexpr uint32_t kFreshPortWindowMs = 10 * 60 * 1000;
-constexpr uint32_t kFreshPortMinIntervalMs = 15000;
-constexpr size_t kFreshPortLimit = 20;
 constexpr uint32_t kWifiBounceMinIntervalMs = 2 * 60 * 1000;
 constexpr uint32_t kHoldTallyOnReconnectMs = 15000;
 constexpr size_t kPacketHeaderRingSize = 128;
 constexpr size_t kAckDeduplicationRingSize = 32;
+constexpr size_t kLogRingBufferSize = 4096;
+constexpr size_t kLogLineBufferSize = 160;
 
 struct RestartRecord {
     uint32_t magic;
@@ -185,6 +185,7 @@ uint32_t duplicate_recent = 0;
 uint32_t consecutive_handshake_failures = 0;
 uint16_t last_rx_flags = 0;
 uint16_t current_local_port = 0;
+uint16_t last_closed_local_port = 0;
 uint16_t last_hello_payload_length = 0;
 std::array<uint8_t, 8> last_hello_payload{};
 std::array<DiagnosticEvent, kDiagnosticEventCount> diagnostic_events{};
@@ -199,18 +200,13 @@ std::array<SessionRecord, 16> session_history{};
 size_t next_session_record = 0;
 size_t session_record_count = 0;
 portMUX_TYPE session_history_mux = portMUX_INITIALIZER_UNLOCKED;
-std::array<uint32_t, kFreshPortLimit> fresh_port_timestamps{};
-size_t fresh_port_timestamp_count = 0;
-bool fresh_port_pending = false;
-bool reused_port_after_drop = false;
-std::atomic<uint32_t> fresh_port_last_granted_ms{0};
-std::atomic<uint32_t> fresh_port_denied_count{0};
-bool has_fresh_port_grant = false;
-uint32_t last_wifi_bounce_ms = 0;
+std::atomic<uint32_t> last_wifi_bounce_ms{0};
 std::atomic<uint32_t> wifi_bounce_count{0};
+std::atomic<uint8_t> consecutive_ping_loss_rounds{0};
 std::atomic<uint32_t> soft_probe_count{0};
 std::atomic<uint32_t> soft_probe_revived_count{0};
 bool soft_probe_sent_for_silence = false;
+bool soft_probe_second_sent_for_silence = false;
 bool soft_probe_awaiting_reply = false;
 bool session_probe_revived = false;
 uint32_t session_started_ms = 0;
@@ -226,9 +222,11 @@ uint8_t consecutive_init_acks = 0;
 std::array<uint32_t, 64> duplicate_timestamps{};
 size_t next_duplicate_timestamp = 0;
 size_t duplicate_timestamp_count = 0;
-std::atomic<bool> duplicate_storm_pending{false};
 std::atomic<uint32_t> ack_retry_ok{0};
 std::atomic<uint32_t> ack_dropped{0};
+std::atomic<uint32_t> max_ack_latency_ms{0};
+std::atomic<uint32_t> log_drops{0};
+RingbufHandle_t log_output_ring = nullptr;
 portMUX_TYPE ping_result_mux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t last_ping_ok = 0;
 uint32_t last_ping_lost = 0;
@@ -265,6 +263,8 @@ std::atomic<bool> wifi_lost{false};
 std::atomic<bool> wifi_session_reset{false};
 std::atomic<bool> wifi_had_ip{false};
 std::atomic<bool> wifi_bounce_pending{false};
+std::atomic<bool> wifi_bounce_requested{false};
+std::atomic<bool> sta_ever_got_ip{false};
 std::atomic<bool> gratuitous_arp_pending{false};
 std::atomic<bool> restart_pending{false};
 std::atomic<bool> roam_scan_pending{false};
@@ -292,7 +292,7 @@ uint16_t read_be16(const uint8_t* data) {
 
 uint32_t millis_now();
 void reset_atem_session(bool close_socket, bool hold_tally = false);
-void handle_handshake_failure(const char* cause, bool close_socket_immediately = false);
+void handle_handshake_failure(const char* cause, bool atem_refused = false);
 
 void record_atem_packet(const char* direction) {
     if (strcmp(direction, "RX") == 0) ++atem_rx_packet_count;
@@ -314,6 +314,49 @@ void write_be16(uint8_t* data, uint16_t value) {
 
 uint32_t millis_now() {
     return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+int buffered_log_vprintf(const char* format, va_list arguments) {
+    char line[kLogLineBufferSize]{};
+    const int formatted_length = vsnprintf(line, sizeof(line), format, arguments);
+    if (formatted_length <= 0) return formatted_length;
+
+    const size_t line_length =
+        std::min(static_cast<size_t>(formatted_length), sizeof(line) - 1);
+    bool dropped = static_cast<size_t>(formatted_length) >= sizeof(line);
+    if (dropped) line[line_length - 1] = '\n';
+    if (!log_output_ring ||
+        xRingbufferSend(log_output_ring, line, line_length, 0) != pdTRUE) {
+        dropped = true;
+    }
+    if (dropped) {
+        ++log_drops;
+    }
+    return formatted_length;
+}
+
+void log_output_task(void*) {
+    while (true) {
+        size_t length = 0;
+        auto* line = static_cast<char*>(
+            xRingbufferReceive(log_output_ring, &length, portMAX_DELAY));
+        if (!line) continue;
+        fwrite(line, 1, length, stdout);
+        fflush(stdout);
+        vRingbufferReturnItem(log_output_ring, line);
+    }
+}
+
+bool initialize_async_logging() {
+    log_output_ring = xRingbufferCreate(kLogRingBufferSize, RINGBUF_TYPE_NOSPLIT);
+    if (!log_output_ring) return false;
+    if (xTaskCreate(log_output_task, "log_output", 2048, nullptr, 1, nullptr) != pdPASS) {
+        vRingbufferDelete(log_output_ring);
+        log_output_ring = nullptr;
+        return false;
+    }
+    esp_log_set_vprintf(buffered_log_vprintf);
+    return true;
 }
 
 void record_diagnostic_event(const char* type, const char* details) {
@@ -389,9 +432,11 @@ void record_session_start(uint32_t now, uint16_t packet_id) {
     last_rx_packet_id = packet_id;
     session_probe_revived = false;
     soft_probe_sent_for_silence = false;
+    soft_probe_second_sent_for_silence = false;
     soft_probe_awaiting_reply = false;
 }
 
+#if defined(CONFIG_TALLY_DIAGNOSTICS) && CONFIG_TALLY_DIAGNOSTICS
 void dump_packet_header_ring(size_t count) {
     std::array<PacketHeaderRecord, 24> snapshot{};
     size_t copied = 0;
@@ -414,6 +459,7 @@ void dump_packet_header_ring(size_t count) {
                  static_cast<unsigned>(packet.length), packet.command);
     }
 }
+#endif
 
 struct ArpLookup {
     struct netif* netif;
@@ -489,6 +535,21 @@ void ping_end(esp_ping_handle_t handle, void* argument) {
     const uint32_t average = context->replies
                                  ? context->total_rtt_ms / context->replies
                                  : 0;
+    if (context->lost == 3) {
+        uint8_t previous = consecutive_ping_loss_rounds.load();
+        while (previous < 2 &&
+               !consecutive_ping_loss_rounds.compare_exchange_weak(previous,
+                                                                    previous + 1)) {}
+        const uint8_t consecutive = previous < 2 ? previous + 1 : previous;
+        const uint32_t last_bounce = last_wifi_bounce_ms.load();
+        const uint32_t now = millis_now();
+        if (consecutive >= 2 &&
+            (!last_bounce || now - last_bounce > kWifiBounceMinIntervalMs)) {
+            wifi_bounce_requested.store(true);
+        }
+    } else {
+        consecutive_ping_loss_rounds.store(0);
+    }
     portENTER_CRITICAL(&ping_result_mux);
     last_ping_ok = context->replies;
     last_ping_lost = context->lost;
@@ -579,7 +640,6 @@ void record_duplicate_received() {
     duplicate_timestamp_count =
         std::min(duplicate_timestamp_count + 1, duplicate_timestamps.size());
     refresh_recent_counters(now);
-    if (duplicate_recent > 50) duplicate_storm_pending.store(true);
 }
 
 void log_reconnect_diagnostic(const char* cause) {
@@ -923,6 +983,7 @@ void wifi_event_handler(void*, esp_event_base_t event_base, int32_t event_id, vo
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(wifi_events, kWifiConnected);
         wifi_had_ip.store(true);
+        sta_ever_got_ip.store(true);
         if (wifi_bounce_pending.load()) gratuitous_arp_pending.store(true);
         debug_tally_pending.store(true);
         if (gratuitous_arp_pending.exchange(false) && station_netif) {
@@ -1030,7 +1091,8 @@ bool suppress_duplicate_ack(uint16_t packet_id) {
 
 bool send_atem_packet(uint8_t flags, uint16_t packet_id, const uint8_t* payload, size_t payload_size,
                       uint8_t header_byte_9 = 0, uint8_t header_byte_6 = 0,
-                      uint8_t header_byte_7 = 0, uint8_t header_byte_8 = 0) {
+                      uint8_t header_byte_7 = 0, uint8_t header_byte_8 = 0,
+                      uint32_t ack_received_ms = 0) {
     uint8_t packet[32]{};
     const size_t packet_size = 12 + payload_size;
     if (atem_socket < 0 || packet_size > sizeof(packet)) return false;
@@ -1055,6 +1117,12 @@ bool send_atem_packet(uint8_t flags, uint16_t packet_id, const uint8_t* payload,
                                 reinterpret_cast<const sockaddr*>(&switcher_address),
                                 sizeof(switcher_address));
         if (sent == static_cast<int>(packet_size)) {
+            if (is_ack && ack_received_ms) {
+                const uint32_t latency = millis_now() - ack_received_ms;
+                uint32_t previous = max_ack_latency_ms.load();
+                while (latency > previous &&
+                       !max_ack_latency_ms.compare_exchange_weak(previous, latency)) {}
+            }
             record_atem_packet("TX");
             record_packet_header('T', packet, packet_size);
             if (is_ack) {
@@ -1375,14 +1443,16 @@ void recover_timed_out_out_of_order_gap() {
 }
 
 void process_atem_ack_request(const uint8_t* packet, size_t packet_size,
-                              uint16_t remote_packet_id) {
+                              uint16_t remote_packet_id, uint32_t received_ms) {
     if (packet_size == 12 && remote_packet_id > 1) {
         init_payload_seen = true;
         init_last_packet_id = remote_packet_id;
     }
     if (kAckDuringInit || init_payload_seen) {
-        if (!suppress_duplicate_ack(remote_packet_id))
-            send_atem_packet(0x10, remote_packet_id, nullptr, 0);
+        if (!suppress_duplicate_ack(remote_packet_id)) {
+            send_atem_packet(0x10, remote_packet_id, nullptr, 0,
+                             0, 0, 0, 0, received_ms);
+        }
     }
 
     if (remote_packet_id >= kAtemPacketIdModulus) {
@@ -1526,7 +1596,7 @@ void process_atem_packet(const uint8_t* packet, size_t packet_size, const sockad
                  last_hello_payload[2], last_hello_payload[3]);
         record_diagnostic_event("hello_rx", hello_event);
 
-        if (!was_connected) {
+        if (!was_connected && payload_status == 2) {
             ESP_LOGI(kTag,
                      "ATEM hello RX payload=%02x %02x %02x %02x %02x %02x %02x %02x "
                      "length=%u connected=0 initialized=%u",
@@ -1536,6 +1606,15 @@ void process_atem_packet(const uint8_t* packet, size_t packet_size, const sockad
                      last_hello_payload[6], last_hello_payload[7],
                      static_cast<unsigned>(payload_size),
                      static_cast<unsigned>(atem_initialized));
+        } else if (!was_connected) {
+            ESP_LOGW(kTag,
+                     "ATEM hello refused payload=%02x %02x %02x %02x %02x %02x %02x %02x "
+                     "length=%u",
+                     last_hello_payload[0], last_hello_payload[1],
+                     last_hello_payload[2], last_hello_payload[3],
+                     last_hello_payload[4], last_hello_payload[5],
+                     last_hello_payload[6], last_hello_payload[7],
+                     static_cast<unsigned>(payload_size));
         }
         if (was_connected && !atem_initialized && payload_status == 2) {
             ESP_LOGW(kTag,
@@ -1554,16 +1633,12 @@ void process_atem_packet(const uint8_t* packet, size_t packet_size, const sockad
             log_reconnect_diagnostic("hello flag received while connected");
             record_session_end("hello while connected");
             record_atem_packet("RX");
-            reset_atem_session(false, true);
+            reset_atem_session(true, true);
             set_state(2);
             return;
         }
         if (payload_status != 2) {
-            if (payload_status == 3)
-                ESP_LOGE(kTag, "ATEM rejected the connection (status=3; no free client slot)");
-            handle_handshake_failure(payload_status == 3
-                                         ? "ATEM reports no free client slot"
-                                         : "invalid hello response");
+            handle_handshake_failure("ATEM busy/refused", true);
             record_atem_packet("RX");
             return;
         }
@@ -1603,6 +1678,7 @@ void process_atem_packet(const uint8_t* packet, size_t packet_size, const sockad
         record_diagnostic_event("soft_probe", "probe_revived");
     }
     soft_probe_sent_for_silence = false;
+    soft_probe_second_sent_for_silence = false;
     last_atem_packet_ms = millis_now();
     last_valid_atem_packet_ms = last_atem_packet_ms;
     atem_silent_wifi_ms = 0;
@@ -1620,7 +1696,7 @@ void process_atem_packet(const uint8_t* packet, size_t packet_size, const sockad
     }
 
     if (!(flags & 0x02) && (flags & 0x01)) {
-        process_atem_ack_request(packet, packet_size, remote_packet_id);
+        process_atem_ack_request(packet, packet_size, remote_packet_id, last_rx_ms);
     }
 
     if ((flags & 0x08) && !(flags & 0x02)) {
@@ -1691,58 +1767,19 @@ bool open_atem_socket() {
         atem_socket = -1;
         return false;
     }
-    ESP_LOGI(kTag, "ATEM UDP socket ready; local port %u, destination %s:%u",
-             static_cast<unsigned>(ntohs(bound_address.sin_port)),
-             tally_settings.switcher_ip, kAtemPort);
-    current_local_port = ntohs(bound_address.sin_port);
-    if (fresh_port_pending) {
-        fresh_port_pending = false;
-        reused_port_after_drop = false;
-    }
-    last_atem_packet_ms = millis_now();
-    return true;
-}
-
-bool request_fresh_local_port(const char* cause) {
-    const uint32_t now = millis_now();
-    size_t kept = 0;
-    for (size_t index = 0; index < fresh_port_timestamp_count; ++index) {
-        if (now - fresh_port_timestamps[index] < kFreshPortWindowMs)
-            fresh_port_timestamps[kept++] = fresh_port_timestamps[index];
-    }
-    fresh_port_timestamp_count = kept;
-
-    uint32_t wait_ms = 0;
-    if (has_fresh_port_grant) {
-        const uint32_t elapsed = now - fresh_port_last_granted_ms.load();
-        if (elapsed < kFreshPortMinIntervalMs)
-            wait_ms = kFreshPortMinIntervalMs - elapsed;
-    }
-    if (fresh_port_timestamp_count >= kFreshPortLimit) {
-        const uint32_t cap_wait_ms =
-            fresh_port_timestamps[0] + kFreshPortWindowMs - now;
-        wait_ms = std::max(wait_ms, cap_wait_ms);
-    }
-    if (wait_ms) {
-        ++fresh_port_denied_count;
-        handshake_backoff_until_ms = now + wait_ms;
-        ESP_LOGW(kTag, "Keeping UDP port %u for %s; fresh port denied for %u ms",
-                 static_cast<unsigned>(current_local_port), cause,
-                 static_cast<unsigned>(wait_ms));
-        record_diagnostic_event("port_choice", "reuse; fresh-port rate limit");
-        reused_port_after_drop = true;
+    const uint16_t local_port = ntohs(bound_address.sin_port);
+    if (last_closed_local_port && local_port == last_closed_local_port) {
+        ESP_LOGW(kTag, "UDP allocator reused the last ATEM local port %u; retrying",
+                 static_cast<unsigned>(local_port));
+        close(atem_socket);
+        atem_socket = -1;
         return false;
     }
-
-    ESP_LOGI(kTag, "Opening a fresh UDP port for %s (%u of %u in 10 minutes)",
-             cause, static_cast<unsigned>(fresh_port_timestamp_count + 1),
-             static_cast<unsigned>(kFreshPortLimit));
-    record_diagnostic_event("port_choice", "new local UDP port");
-    fresh_port_timestamps[fresh_port_timestamp_count++] = now;
-    fresh_port_last_granted_ms.store(now);
-    has_fresh_port_grant = true;
-    fresh_port_pending = true;
-    reused_port_after_drop = false;
+    ESP_LOGI(kTag, "ATEM UDP socket ready; local port %u, destination %s:%u",
+             static_cast<unsigned>(local_port),
+             tally_settings.switcher_ip, kAtemPort);
+    current_local_port = local_port;
+    last_atem_packet_ms = millis_now();
     return true;
 }
 
@@ -1761,6 +1798,7 @@ void reset_atem_session(bool close_socket, bool hold_tally) {
     atem_initialized = false;
     init_last_packet_id = 0;
     soft_probe_sent_for_silence = false;
+    soft_probe_second_sent_for_silence = false;
     soft_probe_awaiting_reply = false;
     session_probe_revived = false;
     recent_ack_ids.fill({});
@@ -1770,7 +1808,7 @@ void reset_atem_session(bool close_socket, bool hold_tally) {
     next_duplicate_timestamp = 0;
     duplicate_timestamp_count = 0;
     duplicate_recent = 0;
-    duplicate_storm_pending.store(false);
+    atem_duplicate_packet_count = 0;
     missed_init_packets.fill(0xFF);
     clear_out_of_order_packets();
     if (preserve_tally) {
@@ -1792,14 +1830,15 @@ void reset_atem_session(bool close_socket, bool hold_tally) {
     output_refresh_pending.store(true);
     if (test_server_mode.load()) debug_tally_pending.store(true);
     if (close_socket && atem_socket >= 0) {
+        last_closed_local_port = current_local_port;
         close(atem_socket);
         atem_socket = -1;
         current_local_port = 0;
     }
 }
 
-void handle_handshake_failure(const char* cause, bool close_socket_immediately) {
-    start_connectivity_diagnostic_ping(cause);
+void handle_handshake_failure(const char* cause, bool atem_refused) {
+    if (!atem_refused) start_connectivity_diagnostic_ping(cause);
     log_reconnect_diagnostic(cause);
     ++consecutive_handshake_failures;
     ++timeout_reconnect_count;
@@ -1809,83 +1848,36 @@ void handle_handshake_failure(const char* cause, bool close_socket_immediately) 
     record_diagnostic_event("handshake_fail", details);
 
     const uint32_t failures = consecutive_handshake_failures;
-    const uint32_t now = millis_now();
-    const bool bounce_due = failures == 3 ||
-                            (failures > 3 && failures % 6 == 0);
-    const bool bounce_interval_elapsed =
-        !last_wifi_bounce_ms ||
-        now - last_wifi_bounce_ms >= kWifiBounceMinIntervalMs;
-    const bool wifi_bounce =
-        bounce_due && (failures == 3 || bounce_interval_elapsed);
-
-    if (wifi_bounce) {
-        fresh_port_pending = false;
-        reused_port_after_drop = false;
-        ESP_LOGI(kTag, "Reconnect ladder: failure=%u action=Wi-Fi bounce and recreate socket",
-                 static_cast<unsigned>(failures));
-        record_session_end(cause);
-        reset_atem_session(true, hold_tally_active);
-        last_wifi_bounce_ms = now;
-        ++wifi_bounce_count;
-        wifi_bounce_pending.store(true);
-        gratuitous_arp_pending.store(true);
-        char bounce_details[48]{};
-        snprintf(bounce_details, sizeof(bounce_details), "failure=%u",
-                 static_cast<unsigned>(failures));
-        record_diagnostic_event("wifi_bounce", bounce_details);
-        const esp_err_t result = esp_wifi_disconnect();
-        if (result != ESP_OK) {
-            wifi_bounce_pending.store(false);
-            ESP_LOGE(kTag, "Could not bounce Wi-Fi after handshake failures: %s",
-                     esp_err_to_name(result));
-        }
-        return;
-    }
-
-    const bool prefer_fresh = close_socket_immediately || !kReuseLocalPort ||
-                              (reused_port_after_drop && strstr(cause, "silent"));
-    const bool fresh_port = prefer_fresh && request_fresh_local_port(cause);
-    const bool fresh_port_denied = prefer_fresh && !fresh_port;
-    const char* action = fresh_port ? "open fresh UDP port" :
-                         fresh_port_denied ? "reuse UDP port until rate limit expires" :
-                         failures >= 4 ? "exponential hello backoff" :
-                         kReuseLocalPort ? "reuse UDP socket for next session" :
-                                           "recreate UDP socket for next session";
-    ESP_LOGI(kTag, "Reconnect ladder: failure=%u action=%s",
-             static_cast<unsigned>(failures), action);
     record_session_end(cause);
-    reset_atem_session(fresh_port, hold_tally_active);
-    if (fresh_port_denied) {
-        ESP_LOGI(kTag, "Next hello round in %u ms",
-                 static_cast<unsigned>(handshake_backoff_until_ms - millis_now()));
-    } else if (failures >= 4) {
-        const uint32_t exponent = std::min<uint32_t>(failures > 4 ? failures - 4 : 0, 3);
-        const uint32_t delay_ms = std::min<uint32_t>(5000U << exponent, 30000U);
+    reset_atem_session(true, hold_tally_active);
+
+    uint32_t delay_ms = 0;
+    if (atem_refused) {
+        delay_ms = 10000 + esp_random() % 5001;
+    } else if (failures != 0) {
+        constexpr std::array<uint32_t, 4> kHandshakeBackoffMs{2000, 5000, 10000, 15000};
+        const size_t index = std::min<size_t>(failures - 1, kHandshakeBackoffMs.size() - 1);
         const int32_t jitter_ms = static_cast<int32_t>(esp_random() % 501U) - 250;
-        const uint32_t actual_delay_ms = static_cast<uint32_t>(
-            std::clamp<int32_t>(static_cast<int32_t>(delay_ms) + jitter_ms, 1000, 30000));
-        handshake_backoff_until_ms = millis_now() + actual_delay_ms;
-        ESP_LOGI(kTag, "Next hello round in %u ms",
-                 static_cast<unsigned>(actual_delay_ms));
+        delay_ms = static_cast<uint32_t>(std::max<int32_t>(
+            0, static_cast<int32_t>(kHandshakeBackoffMs[index]) + jitter_ms));
     }
+    handshake_backoff_until_ms = millis_now() + delay_ms;
+    ESP_LOGW(kTag, "Reconnect ladder: failure=%u action=new UDP socket next hello in %u ms",
+             static_cast<unsigned>(failures), static_cast<unsigned>(delay_ms));
 }
 
 void handle_silent_session_timeout() {
-    const uint32_t now = millis_now();
     ++timeout_reconnect_count;
     log_reconnect_diagnostic("ATEM session silent");
-    dump_packet_header_ring(24);
+#if defined(CONFIG_TALLY_DIAGNOSTICS) && CONFIG_TALLY_DIAGNOSTICS
+    dump_packet_header_ring(8);
+#endif
     record_diagnostic_event("timeout", "ATEM session silent");
     start_connectivity_diagnostic_ping("silent session timeout");
     record_session_end("silent timeout");
 
-    const bool fresh_port = request_fresh_local_port("silent session timeout");
-    if (!fresh_port) {
-        ESP_LOGW(kTag, "Reusing UDP port after fresh-port rate-limit wait of %u ms",
-                 static_cast<unsigned>(handshake_backoff_until_ms - now));
-    }
-
-    reset_atem_session(fresh_port, true);
+    reset_atem_session(true, true);
+    handshake_backoff_until_ms = millis_now();
     set_state(2);
 }
 
@@ -1909,25 +1901,6 @@ void clear_held_tally_if_expired(uint32_t now) {
     record_diagnostic_event("tally_hold", "expired; flags cleared");
 }
 
-void handle_duplicate_storm() {
-    if (!duplicate_storm_pending.exchange(false)) return;
-    const uint32_t now = millis_now();
-    log_reconnect_diagnostic("dup_storm");
-    record_diagnostic_event("dup_storm", "more than 50 duplicates in 10 seconds");
-    start_connectivity_diagnostic_ping("dup_storm");
-    record_session_end("dup_storm");
-    const bool fresh_port = request_fresh_local_port("dup_storm");
-    reset_atem_session(fresh_port, true);
-    set_state(2);
-    if (!fresh_port) {
-        ESP_LOGW(kTag, "dup_storm reusing UDP port after rate-limit wait of %u ms",
-                 static_cast<unsigned>(handshake_backoff_until_ms - now));
-    }
-    duplicate_timestamps.fill(0);
-    duplicate_timestamp_count = 0;
-    duplicate_recent = 0;
-}
-
 void report_atem_health() {
     wifi_ap_record_t access_point{};
     char bssid[18] = "none";
@@ -1943,40 +1916,49 @@ void report_atem_health() {
         channel = access_point.primary;
     }
     refresh_recent_counters(millis_now());
-    ESP_LOGI(kTag,
-             "Health: heap=%u min_heap=%u largest_block=%u RSSI=%d dBm send_failures=%u ENOMEM=%u "
-             "reconnects(timeout/wifi/manual)=%u/%u/%u ATEM_stack_highwater=%u "
-             "ATEM_packets(rx/tx/duplicate/reordered)=%u/%u/%u/%u skipped_gaps=%u "
-             "hello_tx=%u hello_rx=%u hello_close_rx=%u dup_last_10s=%u ack_tx=%u "
-             "ack_retry_ok=%u ack_dropped=%u local_port=%u wifi_bssid=%s wifi_channel=%d "
-             "consecutive_handshake_failures=%u soft_probes=%u soft_probe_revived=%u",
+    const uint32_t ack_latency = max_ack_latency_ms.exchange(0);
+    ESP_LOGI(kTag, "Health: heap=%u min_heap=%u largest_block=%u RSSI=%d "
+                  "send_failures=%u ENOMEM=%u",
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
              static_cast<unsigned>(esp_get_minimum_free_heap_size()),
-             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)), rssi,
-             static_cast<unsigned>(atem_send_failure_count),
-             static_cast<unsigned>(atem_enomem_send_failure_count),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
+             rssi, static_cast<unsigned>(atem_send_failure_count),
+             static_cast<unsigned>(atem_enomem_send_failure_count));
+    ESP_LOGI(kTag, "Health: reconnects(timeout/wifi/manual)=%u/%u/%u "
+                  "ATEM_stack_highwater=%u",
              static_cast<unsigned>(timeout_reconnect_count),
              static_cast<unsigned>(wifi_reconnect_count),
              static_cast<unsigned>(manual_reconnect_count),
              static_cast<unsigned>(atem_task_handle
                                       ? uxTaskGetStackHighWaterMark(atem_task_handle)
-                                      : 0),
+                                      : 0));
+    ESP_LOGI(kTag, "Health: ATEM_packets(rx/tx/duplicate/reordered)=%u/%u/%u/%u "
+                  "skipped_gaps=%u",
              static_cast<unsigned>(atem_rx_packet_count),
              static_cast<unsigned>(atem_tx_packet_count),
              static_cast<unsigned>(atem_duplicate_packet_count),
              static_cast<unsigned>(atem_out_of_order_packet_count),
-             static_cast<unsigned>(atem_skipped_gap_count),
+             static_cast<unsigned>(atem_skipped_gap_count));
+    ESP_LOGI(kTag, "Health: hello_tx=%u hello_rx=%u hello_close_rx=%u "
+                  "dup_last_10s=%u",
              static_cast<unsigned>(hello_tx_count),
              static_cast<unsigned>(hello_rx_count),
              static_cast<unsigned>(hello_close_rx_count),
-             static_cast<unsigned>(duplicate_recent),
+             static_cast<unsigned>(duplicate_recent));
+    ESP_LOGI(kTag, "Health: ack_tx=%u ack_retry_ok=%u ack_dropped=%u",
              static_cast<unsigned>(ack_tx_count),
              static_cast<unsigned>(ack_retry_ok.load()),
-             static_cast<unsigned>(ack_dropped.load()),
+             static_cast<unsigned>(ack_dropped.load()));
+    ESP_LOGI(kTag, "Health: local_port=%u wifi_bssid=%s wifi_channel=%d "
+                  "handshake_failures=%u",
              static_cast<unsigned>(current_local_port), bssid, channel,
-             static_cast<unsigned>(consecutive_handshake_failures),
+             static_cast<unsigned>(consecutive_handshake_failures));
+    ESP_LOGI(kTag, "Health: soft_probes=%u soft_probe_revived=%u "
+                  "max_ack_latency_ms=%u log_drops=%u",
              static_cast<unsigned>(soft_probe_count.load()),
-             static_cast<unsigned>(soft_probe_revived_count.load()));
+             static_cast<unsigned>(soft_probe_revived_count.load()),
+             static_cast<unsigned>(ack_latency),
+             static_cast<unsigned>(log_drops.load()));
 }
 
 void run_atem_client() {
@@ -2029,6 +2011,35 @@ void run_atem_client() {
 
 }
 
+void process_wifi_bounce_request() {
+    if (!wifi_bounce_requested.exchange(false)) return;
+    const uint32_t now = millis_now();
+    const uint32_t last_bounce = last_wifi_bounce_ms.load();
+    if (atem_connected.load() || !wifi_events ||
+        !(xEventGroupGetBits(wifi_events) & kWifiConnected) ||
+        consecutive_ping_loss_rounds.load() < 2 ||
+        (last_bounce && now - last_bounce <= kWifiBounceMinIntervalMs)) {
+        return;
+    }
+
+    ESP_LOGW(kTag, "ATEM unreachable in two consecutive ping rounds; bouncing Wi-Fi");
+    record_diagnostic_event("wifi_bounce", "two consecutive pings lost all echoes");
+    last_wifi_bounce_ms.store(now);
+    ++wifi_bounce_count;
+    consecutive_ping_loss_rounds.store(0);
+    wifi_bounce_pending.store(true);
+    gratuitous_arp_pending.store(true);
+    reset_atem_session(true, true);
+
+    const esp_err_t result = esp_wifi_disconnect();
+    if (result != ESP_OK) {
+        wifi_bounce_pending.store(false);
+        gratuitous_arp_pending.store(false);
+        ESP_LOGE(kTag, "Could not bounce Wi-Fi after ATEM ping loss: %s",
+                 esp_err_to_name(result));
+    }
+}
+
 void atem_client_task(void*) {
     reset_atem_session(false);
     if (!last_valid_atem_packet_ms) last_valid_atem_packet_ms = millis_now();
@@ -2048,16 +2059,17 @@ void atem_client_task(void*) {
         }
         if (wifi_session_needs_reset) {
             record_session_end("Wi-Fi loss");
-            reset_atem_session(false, true);
+            reset_atem_session(true, true);
             set_state(2);
         }
         if (manual_reset_requested.exchange(false)) {
             ++manual_reconnect_count;
             log_reconnect_diagnostic("manual reset");
             record_session_end("manual reset");
-            reset_atem_session(false, true);
+            reset_atem_session(true, true);
             set_state(2);
         }
+        process_wifi_bounce_request();
 
         const EventBits_t bits = xEventGroupGetBits(wifi_events);
         const uint32_t loop_now = millis_now();
@@ -2071,7 +2083,6 @@ void atem_client_task(void*) {
             } else {
                 if (!atem_connected) set_state(2);
                 run_atem_client();
-                handle_duplicate_storm();
                 const uint32_t now = millis_now();
                 if (init_payload_seen && !atem_initialized &&
                     now - last_init_request_check_ms >= kInitRequestCheckMs) {
@@ -2094,18 +2105,25 @@ void atem_client_task(void*) {
                                                 ? "sent"
                                                 : "send failed");
                 }
+                if (atem_connected && !soft_probe_second_sent_for_silence &&
+                    last_valid_atem_packet_ms &&
+                    now - last_valid_atem_packet_ms >= kSecondSoftProbeMs) {
+                    soft_probe_second_sent_for_silence = true;
+                    ++soft_probe_count;
+                    soft_probe_awaiting_reply =
+                        send_atem_packet(0x10, last_remote_packet_id, nullptr, 0) ||
+                        soft_probe_awaiting_reply;
+                    ESP_LOGW(kTag, "soft_probe_2 id=%u sent=%u",
+                             static_cast<unsigned>(last_remote_packet_id),
+                             static_cast<unsigned>(soft_probe_awaiting_reply));
+                    record_diagnostic_event("soft_probe", "second probe");
+                }
                 if (atem_connected && last_valid_atem_packet_ms &&
                     now - last_valid_atem_packet_ms >= kSilentTimeoutEstablishedMs) {
                     handle_silent_session_timeout();
                 } else if (!atem_connected && handshake_started_ms) {
-                    const uint32_t handshake_timeout =
-                        reused_port_after_drop ? 3000 : kSilentTimeoutHandshakeMs;
-                    if (now - handshake_started_ms >= handshake_timeout) {
-                        handle_handshake_failure(
-                            reused_port_after_drop
-                                ? "reused-port handshake silent for 3000 ms"
-                                : "hello sent; no valid reply within 5000 ms",
-                            reused_port_after_drop);
+                    if (now - handshake_started_ms >= kSilentTimeoutHandshakeMs) {
+                        handle_handshake_failure("hello sent; no valid reply within 5000 ms");
                     }
                 }
 
@@ -2208,8 +2226,8 @@ size_t tally_atem_diag_snapshot(char* output, size_t capacity) {
            "ATEM: connected=%u initialized=%u local_port=%u handshake_failures=%u "
            "hello_tx=%u hello_rx=%u hello_close_rx=%u ack_tx=%u ack_retry_ok=%u "
            "ack_dropped=%u dup_last_10s=%u\n"
-           "Reconnect controls: fresh_port_last_granted_ms=%u fresh_port_denied_count=%u "
-           "soft_probe_count=%u soft_probe_revived_count=%u wifi_bounce_count=%u\n"
+           "Reconnect controls: soft_probe_count=%u soft_probe_revived_count=%u "
+           "wifi_bounce_count=%u ping_loss_rounds=%u max_ack_latency_ms=%u log_drops=%u\n"
            "Ping: ok=%u lost=%u avg_rtt_ms=%u completed_ms=%u ARP=%s\n",
            restart_reason, static_cast<unsigned>(atem_connected.load()),
            static_cast<unsigned>(atem_initialized),
@@ -2222,11 +2240,12 @@ size_t tally_atem_diag_snapshot(char* output, size_t capacity) {
            static_cast<unsigned>(ack_retry_ok.load()),
            static_cast<unsigned>(ack_dropped.load()),
            static_cast<unsigned>(duplicate_recent),
-           static_cast<unsigned>(fresh_port_last_granted_ms.load()),
-           static_cast<unsigned>(fresh_port_denied_count.load()),
            static_cast<unsigned>(soft_probe_count.load()),
            static_cast<unsigned>(soft_probe_revived_count.load()),
            static_cast<unsigned>(wifi_bounce_count.load()),
+           static_cast<unsigned>(consecutive_ping_loss_rounds.load()),
+           static_cast<unsigned>(max_ack_latency_ms.load()),
+           static_cast<unsigned>(log_drops.load()),
            static_cast<unsigned>(ping_ok), static_cast<unsigned>(ping_lost),
            static_cast<unsigned>(ping_rtt), static_cast<unsigned>(ping_time),
            arp_found ? "present" : "missing");
@@ -2362,6 +2381,9 @@ void validate_stored_gpio_settings() {
 }  // namespace
 
 extern "C" void app_main(void) {
+    if (!initialize_async_logging()) {
+        ESP_LOGE(kTag, "Could not initialize asynchronous logging");
+    }
     ESP_LOGI(kTag, "Boot reset reason: %d", static_cast<int>(esp_reset_reason()));
     if (restart_record.magic == 0x4154454D) {
         ESP_LOGW(kTag, "Last restart reason: %s", restart_record.reason);
@@ -2455,7 +2477,8 @@ extern "C" void app_main(void) {
             web_server_started = true;
         }
         if (!wifi_connected) {
-            if (tally_settings.wifi_ssid[0] != '\0' && !fallback_ap_active &&
+            if (tally_settings.wifi_ssid[0] != '\0' && !sta_ever_got_ip.load() &&
+                !fallback_ap_active &&
                 millis_now() - boot_ms >= 10000) {
                 ESP_LOGW(kTag, "Wi-Fi unavailable; enabling setup access point");
                 const esp_err_t mode_result = esp_wifi_set_mode(WIFI_MODE_APSTA);

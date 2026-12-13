@@ -33,4 +33,8 @@ config TALLY_NEOPIXEL_GPIO
     default 4 if IDF_TARGET_ESP32C3
     default 13
 
+config TALLY_DIAGNOSTICS
+    bool "Enable ATEM packet dump diagnostics"
+    default n
+
 endmenu
